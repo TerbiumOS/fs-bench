@@ -1,99 +1,123 @@
-import type { Browser } from 'puppeteer';
-import * as puppeteer from 'puppeteer';
-import express from 'express';
+import { existsSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { resolve } from 'node:path';
 
-import { BACKEND_DISPLAY_NAMES, BROWSER_BACKEND_BUNDLES } from './backends.js';
-import type {
-  BackendName,
-  BackendOutcome,
-  BenchmarkCase,
-  BenchmarkReport,
-  CaseOutcome,
-  CliOptions,
-} from './types.js';
+import express from 'express';
+import type { Browser, LaunchOptions } from 'puppeteer';
+import * as puppeteer from 'puppeteer';
+
+import { runPageSuite, type PageRunArgs, type PageRunOutput } from './page-suite.js';
+import type { CliOptions, ResolvedEngine, ScenarioDefinition } from './types.js';
 
 export interface BrowserBenchmarkRun {
-  backends: BackendOutcome[];
-  browser: {
-    userAgent?: string | undefined;
-    platform?: string | undefined;
-    hardwareConcurrency?: number | undefined;
-    deviceMemoryGiB?: number | undefined;
-    reason?: string | undefined;
+  results: PageRunOutput['results'];
+  browser: PageRunOutput['browser'] & {
+    version?: string | undefined;
+    executablePath?: string | undefined;
   };
+  consoleErrors: string[];
 }
 
-function buildBackendOutcome(backendName: BackendName, available: boolean, reason?: string): BackendOutcome {
-  const outcome: BackendOutcome = {
-    name: backendName,
-    displayName: BACKEND_DISPLAY_NAMES[backendName],
-    available,
-    capabilities: {
-      readFile: available,
-      writeFile: available,
-    },
-    results: {},
-  };
+interface ProgressEvent {
+  type: string;
+  scenarioId: string;
+  scenarioName: string;
+  scenarioIndex?: number;
+  scenarioCount?: number;
+  engineId?: string;
+  engineLabel?: string;
+  status?: string;
+  medianMs?: number;
+  error?: string;
+}
 
-  if (reason) {
-    outcome.reason = reason;
+async function resolveBrowserExecutable(explicit: string | null): Promise<string | undefined> {
+  if (explicit) {
+    return explicit;
   }
 
-  return outcome;
+  if (process.env.PUPPETEER_EXECUTABLE_PATH) {
+    return process.env.PUPPETEER_EXECUTABLE_PATH;
+  }
+
+  try {
+    const bundled = await puppeteer.executablePath();
+    if (bundled && existsSync(bundled)) {
+      return bundled;
+    }
+  } catch {
+    // Puppeteer's managed Chrome is not installed; try system browsers below.
+  }
+
+  const candidates: string[] = [];
+  const programFiles = process.env.PROGRAMFILES;
+  const programFilesX86 = process.env['PROGRAMFILES(X86)'];
+  const localAppData = process.env.LOCALAPPDATA;
+
+  if (programFiles) {
+    candidates.push(
+      resolve(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      resolve(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    );
+  }
+  if (programFilesX86) {
+    candidates.push(
+      resolve(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      resolve(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    );
+  }
+  if (localAppData) {
+    candidates.push(resolve(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+  }
+
+  candidates.push(
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/microsoft-edge',
+  );
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return undefined;
 }
 
-function buildUnavailableRun(selectedBackends: BackendName[], reason: string): BrowserBenchmarkRun {
-  const shortReason = reason.split('\n')[0];
-
-  return {
-    browser: {
-      reason: shortReason,
-    },
-    backends: selectedBackends.map((backendName) => {
-      const backendOutcome = buildBackendOutcome(backendName, false, shortReason);
-
-      return backendOutcome;
-    }),
-  };
-}
-
-function toBrowserCase(benchmarkCase: BenchmarkCase): BenchmarkCase {
-  return {
-    kind: benchmarkCase.kind,
-    label: benchmarkCase.label,
-    fileCount: benchmarkCase.fileCount,
-    fileSizeBytes: benchmarkCase.fileSizeBytes,
-  };
-}
-
-async function launchBrowser(): Promise<Browser> {
-  return puppeteer.launch({
-    headless: true,
-    args: ['--disable-dev-shm-usage', '--no-sandbox'],
-  });
-}
-
-async function startServer(): Promise<{ server: Server; url: string }> {
+async function startServer(engines: ResolvedEngine[]): Promise<{ server: Server; url: string }> {
   const app = express();
-  
-  for (const [name, path] of Object.entries(BROWSER_BACKEND_BUNDLES)) {
-    app.get(`/bundles/${name}.js`, (req, res) => {
-      res.sendFile(path);
-    });
-  }
 
-  app.get('/', (req, res) => {
-    res.send('<!doctype html><html><body></body></html>');
+  engines.forEach((engine, index) => {
+    if (!engine.bundlePath) {
+      return;
+    }
+    const bundlePath = resolve(engine.bundlePath);
+    app.get(`/bundles/${index}.js`, (_req, res) => {
+      res.sendFile(bundlePath, { dotfiles: 'allow' });
+    });
+  });
+
+  app.get('/favicon.ico', (_req, res) => {
+    res.status(204).end();
+  });
+
+  app.get('/', (_req, res) => {
+    res.type('html').send('<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"></head><body></body></html>');
   });
 
   const server = createServer(app);
-  
-  return new Promise((resolve) => {
+
+  return new Promise((resolveListen) => {
     server.listen(0, '127.0.0.1', () => {
       const address = server.address() as AddressInfo;
-      resolve({
+      resolveListen({
         server,
         url: `http://127.0.0.1:${address.port}`,
       });
@@ -101,356 +125,123 @@ async function startServer(): Promise<{ server: Server; url: string }> {
   });
 }
 
-async function loadBrowserBundles(page: import('puppeteer').Page, selectedBackends: BackendName[], serverUrl: string): Promise<void> {
-  for (const backendName of selectedBackends) {
-    await page.addScriptTag({ url: `${serverUrl}/bundles/${backendName}.js` });
-  }
-}
-
 export async function runBrowserBenchmarks(
   options: CliOptions,
-  cases: BenchmarkCase[],
+  engines: ResolvedEngine[],
+  scenarios: ScenarioDefinition[],
   runId: string,
 ): Promise<BrowserBenchmarkRun> {
-  const selectedBackends = options.backends;
+  const serverSetup = await startServer(engines);
+  const server = serverSetup.server;
+  const serverUrl = serverSetup.url;
   let browser: Browser | null = null;
-  let serverInstance: Server | null = null;
-  let serverUrl = '';
 
   try {
-    const serverSetup = await startServer();
-    serverInstance = serverSetup.server;
-    serverUrl = serverSetup.url;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return buildUnavailableRun(selectedBackends, `Could not start local server: ${message}`);
-  }
+    const executablePath = await resolveBrowserExecutable(options.browserPath);
+    const launchOptions: LaunchOptions = {
+      headless: options.headless,
+      args: ['--disable-dev-shm-usage', '--no-sandbox'],
+      protocolTimeout: 0,
+    };
 
-  try {
-    browser = await launchBrowser();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (serverInstance) serverInstance.close();
-    return buildUnavailableRun(selectedBackends, `Puppeteer could not launch Chromium: ${message}`);
-  }
-
-  try {
-    const page = await browser.newPage();
+    if (executablePath) {
+      launchOptions.executablePath = executablePath;
+    }
 
     try {
-      await page.goto(serverUrl);
-      await page.addScriptTag({ content: 'window.__name = function(target, value) { Object.defineProperty(target, "name", { value, configurable: true }); return target; };' });
-      await loadBrowserBundles(page, selectedBackends, serverUrl);
-
-      const browserResult = await page.evaluate(
-        async ({ selectedBackends: names, cases: benchmarkCases, repetitions, runId: browserRunId }) => {
-          const globalScope = globalThis as any;
-          const textEncoder = new TextEncoder();
-
-          const createPayload = (label: string, sizeBytes: number): Uint8Array => {
-            const payload = new Uint8Array(sizeBytes);
-            const seed = textEncoder.encode(label);
-
-            for (let index = 0; index < payload.length; index += 1) {
-              const seedByte = seed[index % seed.length] ?? 0;
-              payload[index] = seedByte ^ (index & 0xff);
-            }
-
-            return payload;
-          };
-
-          const createFixturePaths = (backendName: BackendName, benchmarkCase: BenchmarkCase, repetitionIndex: number): string[] => {
-            return Array.from({ length: benchmarkCase.fileCount }, (_, fileIndex) => {
-              const suffix = `${benchmarkCase.kind}-${benchmarkCase.fileSizeBytes}-${benchmarkCase.fileCount}-${repetitionIndex}-${fileIndex}`;
-              return `/${backendName}-${browserRunId}-${suffix}.bin`;
-            });
-          };
-
-          const calculateThroughput = (bytes: number, elapsedMs: number): number => {
-            return bytes / (elapsedMs / 1000) / 1_000_000;
-          };
-
-          const mean = (values: number[]): number => {
-            return values.reduce((total, value) => total + value, 0) / values.length;
-          };
-
-          const createFilerBackend = (name: string): Promise<any> => {
-            return new Promise((resolve, reject) => {
-              const filerGlobal = globalScope.Filer;
-
-              if (!filerGlobal?.FileSystem) {
-                reject(new Error('Filer browser bundle is not available'));
-                return;
-              }
-
-              const fsInstance = new filerGlobal.FileSystem(
-                {
-                  name,
-                  provider: new filerGlobal.FileSystem.providers.Memory(name),
-                },
-                (error: unknown) => {
-                  if (error) {
-                    reject(error);
-                    return;
-                  }
-
-                  resolve(fsInstance);
-                },
-              );
-            });
-          };
-
-          const createLightningBackend = (name: string): any => {
-            const lightningGlobal = globalScope.LightningFS;
-
-            if (typeof lightningGlobal !== 'function') {
-              throw new Error('LightningFS browser bundle is not available');
-            }
-
-            return new lightningGlobal(name, { wipe: true });
-          };
-
-          const createTfsBackend = async (name: string): Promise<any> => {
-            const tfsGlobal = globalScope.tfs;
-
-            if (!tfsGlobal) {
-              throw new Error('TFS browser bundle is not available');
-            }
-
-            if (!globalScope.navigator?.storage?.getDirectory) {
-              throw new Error('TFS requires the File System Access API');
-            }
-
-            const rootHandle = await globalScope.navigator.storage.getDirectory();
-            const backendHandle = await rootHandle.getDirectoryHandle(name, { create: true });
-
-            return new tfsGlobal(backendHandle);
-          };
-
-          const createBackend = async (backendName: BackendName): Promise<{ name: BackendName; displayName: string; available: boolean; reason?: string; fs?: any }> => {
-            const displayName = backendName === 'filer' ? 'Filer' : backendName === 'lightningfs' ? 'LightningFS' : 'TFS';
-
-            try {
-              if (backendName === 'filer') {
-                const fs = await createFilerBackend(`fs-bench-${browserRunId}-filer`);
-                return { name: backendName, displayName, available: true, fs };
-              }
-
-              if (backendName === 'lightningfs') {
-                const fs = createLightningBackend(`fs-bench-${browserRunId}-lightningfs`);
-                return { name: backendName, displayName, available: true, fs };
-              }
-
-              const fs = await createTfsBackend(`fs-bench-${browserRunId}-tfs`);
-              return { name: backendName, displayName, available: true, fs };
-            } catch (error) {
-              return {
-                name: backendName,
-                displayName,
-                available: false,
-                reason: error instanceof Error ? error.message : String(error),
-              };
-            }
-          };
-
-          const measureOnce = async (
-            fsRaw: any,
-            backendName: BackendName,
-            benchmarkCase: BenchmarkCase,
-            repetitionIndex: number,
-            payload: Uint8Array,
-            paths: string[],
-          ): Promise<CaseOutcome> => {
-            // Normalize the fs object to find promises
-            let promisesApi = fsRaw?.promises;
-            if (backendName === 'tfs' && fsRaw?.fs?.promises) {
-              promisesApi = fsRaw.fs.promises;
-            } else if (backendName === 'tfs' && fsRaw?.promises) {
-              promisesApi = fsRaw.promises;
-            }
-
-            const writeFile = promisesApi?.writeFile;
-            const readFile = promisesApi?.readFile;
-            let start = 0;
-
-            try {
-              if (benchmarkCase.kind === 'read') {
-                if (!writeFile || !readFile) {
-                  return { status: 'na' };
-                }
-
-                for (const path of paths) {
-                  await writeFile(path, payload);
-                }
-              } else if (!writeFile) {
-                return { status: 'na' };
-              }
-
-              start = performance.now();
-
-              if (benchmarkCase.kind === 'write') {
-                for (const path of paths) {
-                  await writeFile(path, payload);
-                }
-              } else {
-                if (!readFile) {
-                  return { status: 'na' };
-                }
-
-                for (const path of paths) {
-                  await readFile(path);
-                }
-              }
-            } catch (error) {
-              return {
-                status: 'dnf',
-                message: error instanceof Error ? error.message : String(error),
-              };
-            }
-
-            const elapsedMs = performance.now() - start;
-            const bytes = benchmarkCase.fileCount * benchmarkCase.fileSizeBytes;
-
-            return {
-              status: 'ok',
-              mbPerSec: calculateThroughput(bytes, elapsedMs),
-            };
-          };
-
-          const measureCase = async (
-            fs: any,
-            backendName: BackendName,
-            benchmarkCase: BenchmarkCase,
-            repetitionsCount: number,
-          ): Promise<CaseOutcome> => {
-            const samples: number[] = [];
-            let payload: Uint8Array;
-            let paths: string[];
-
-            try {
-              payload = createPayload(`${backendName}:${benchmarkCase.label}`, benchmarkCase.fileSizeBytes);
-              paths = createFixturePaths(backendName, benchmarkCase, 0);
-            } catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-
-              throw new Error(
-                `Failed to prepare ${backendName} ${benchmarkCase.label} (${benchmarkCase.fileSizeBytes} bytes): ${message}`,
-              );
-            }
-
-            for (let repetitionIndex = 0; repetitionIndex < repetitionsCount; repetitionIndex += 1) {
-              const result = await measureOnce(fs, backendName, benchmarkCase, repetitionIndex, payload, paths);
-
-              if (result.status !== 'ok' || typeof result.mbPerSec !== 'number') {
-                return result;
-              }
-
-              samples.push(result.mbPerSec);
-            }
-
-            return {
-              status: 'ok',
-              mbPerSec: mean(samples),
-            };
-          };
-
-          const backends: BackendOutcome[] = [];
-
-          for (const backendName of names as BackendName[]) {
-            const resolvedBackend = await createBackend(backendName);
-            
-            let promisesApi = resolvedBackend.fs?.promises;
-            let callbackApi = resolvedBackend.fs;
-            let shellApi = resolvedBackend.fs?.shell;
-
-            if (backendName === 'tfs' && resolvedBackend.fs) {
-              promisesApi = resolvedBackend.fs.fs?.promises || resolvedBackend.fs.promises;
-              callbackApi = resolvedBackend.fs.fs || resolvedBackend.fs;
-              shellApi = resolvedBackend.fs.shell || resolvedBackend.fs.fs?.shell;
-            }
-
-            const backendOutcome: BackendOutcome = {
-              name: resolvedBackend.name,
-              displayName: resolvedBackend.displayName,
-              available: resolvedBackend.available,
-              capabilities: {
-                readFile: Boolean(resolvedBackend.available && promisesApi?.readFile),
-                writeFile: Boolean(resolvedBackend.available && promisesApi?.writeFile),
-                fs: Boolean(resolvedBackend.available && typeof callbackApi === 'object'),
-                promises: Boolean(resolvedBackend.available && typeof promisesApi === 'object'),
-                shell: Boolean(resolvedBackend.available && typeof shellApi === 'object'),
-              },
-              results: {},
-            };
-
-            if (!resolvedBackend.available || !resolvedBackend.fs) {
-              for (const benchmarkCase of benchmarkCases as BenchmarkCase[]) {
-                backendOutcome.results[benchmarkCase.label] = {
-                  status: 'na',
-                };
-              }
-
-              backends.push(backendOutcome);
-              continue;
-            }
-
-            for (const benchmarkCase of benchmarkCases as BenchmarkCase[]) {
-              backendOutcome.results[benchmarkCase.label] = await measureCase(
-                resolvedBackend.fs,
-                backendName,
-                benchmarkCase,
-                repetitions,
-              );
-            }
-
-            backends.push(backendOutcome);
-          }
-
-          const browser = globalScope.navigator as {
-            userAgent?: string;
-            platform?: string;
-            hardwareConcurrency?: number;
-            deviceMemory?: number;
-          };
-
-          return {
-            backends,
-            browser: {
-              userAgent: browser.userAgent,
-              platform: browser.platform,
-              hardwareConcurrency: browser.hardwareConcurrency,
-              deviceMemoryGiB: typeof browser.deviceMemory === 'number' ? browser.deviceMemory : undefined,
-            },
-          };
-        },
-        {
-          selectedBackends,
-          cases: cases.map(toBrowserCase),
-          repetitions: options.repetitions,
-          runId,
-        },
+      browser = await puppeteer.launch(launchOptions);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Could not launch a browser for fs-bench: ${message}. Install one with "npx puppeteer browsers install chrome" or pass --browser <path>.`,
       );
+    }
 
-      // Sanitize reasons coming back from the page: truncate long stack traces
-      for (const b of browserResult.backends) {
-        if (b.reason && typeof b.reason === 'string') {
-          b.reason = b.reason.split('\n')[0];
-        }
+    const page = await browser.newPage();
+    const consoleErrors: string[] = [];
+
+    page.on('console', (message) => {
+      if (message.type() === 'error') {
+        consoleErrors.push(message.text());
+      }
+    });
+    page.on('pageerror', (error) => {
+      consoleErrors.push(`pageerror: ${error instanceof Error ? error.message : String(error)}`);
+    });
+
+    await page.goto(serverUrl);
+    await page.addScriptTag({
+      content: 'window.__name = function(target, value) { Object.defineProperty(target, "name", { value, configurable: true }); return target; };',
+    });
+
+    for (const [index, engine] of engines.entries()) {
+      if (!engine.bundlePath || !engine.globalName) {
+        continue;
       }
 
-      return {
-        backends: browserResult.backends,
-        browser: browserResult.browser,
-      };
-    } finally {
-      await page.close();
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+      await page.addScriptTag({ url: `${serverUrl}/bundles/${index}.js` });
+      const captured = await page.evaluate(
+        ({ id, globalName }) => {
+          const scope = globalThis as any;
+          scope.__fsBenchBundles = scope.__fsBenchBundles ?? {};
+          const value = scope[globalName];
+          if (!value) {
+            return false;
+          }
+          scope.__fsBenchBundles[id] = value;
+          return true;
+        },
+        { id: engine.id, globalName: engine.globalName },
+      );
 
-    return buildUnavailableRun(selectedBackends, `Puppeteer benchmark run failed: ${message}`);
+      if (!captured) {
+        throw new Error(`Bundle "${engine.id}" loaded but did not define global "${engine.globalName}"`);
+      }
+    }
+
+    await page.exposeFunction('__fsBenchProgress', (event: ProgressEvent) => {
+      if (options.quiet) {
+        return;
+      }
+      if (event.type === 'scenario-start') {
+        process.stderr.write(`[${event.scenarioIndex}/${event.scenarioCount}] ${event.scenarioName}\n`);
+      } else if (event.type === 'cell-done') {
+        const outcome =
+          event.status === 'ok' && typeof event.medianMs === 'number'
+            ? `${event.medianMs.toFixed(3)} ms`
+            : `error: ${event.error ?? 'unknown error'}`;
+        process.stderr.write(`  ${event.engineLabel}: ${outcome}\n`);
+      }
+    });
+
+    const pageArgs: PageRunArgs = {
+      runId,
+      rootName: `fs-bench-${runId}`,
+      engines: engines.map((engine) => ({
+        id: engine.id,
+        kind: engine.kind,
+        label: engine.label,
+        globalName: engine.globalName,
+      })),
+      scenarios,
+      iterations: options.n,
+      warmup: options.warmup,
+    };
+
+    const pageResult = (await page.evaluate(runPageSuite as any, pageArgs as any)) as PageRunOutput;
+    const browserVersion = await browser.version();
+
+    return {
+      results: pageResult.results,
+      browser: {
+        ...pageResult.browser,
+        version: browserVersion,
+        executablePath: executablePath ?? (await resolveBrowserExecutable(null)) ?? undefined,
+      },
+      consoleErrors,
+    };
   } finally {
     await browser?.close().catch(() => undefined);
-    serverInstance?.close();
+    server.close();
   }
 }
